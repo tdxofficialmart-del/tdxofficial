@@ -189,9 +189,19 @@ class ProcessManager:
                     if self.is_process_alive(pid):
                         bot_info = self.registry.get(username)
                         if bot_info:
+                            # SECURITY: Kill any process claiming to be the main bot
+                            if username == BOT_USERNAME or bot_info.token == BOT_TOKEN:
+                                logger.warning(f"Killing unauthorized main-bot process: @{username} (PID: {pid})")
+                                try:
+                                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                                except Exception:
+                                    pass
+                                continue
                             bot_info.pid = pid
                             bot_info.status = "running"
-                            bot_info.started_at = datetime.now().isoformat()
+                            # Preserve original started_at if exists, otherwise set to now
+                            if not bot_info.started_at:
+                                bot_info.started_at = datetime.now().isoformat()
                 self.registry.save()
             except Exception as e:
                 logger.error(f"Failed to load PIDs: {e}")
@@ -654,13 +664,59 @@ class HostBot:
             )
             return
 
+        # Normalize username
         username = username.lstrip("@").lower()
 
-        # Check if bot with this username already exists
+        # ===== SECURITY CHECKS =====
+        # 1. Prevent hosting the main controller bot itself
+        if token == BOT_TOKEN:
+            temp_path.unlink(missing_ok=True)
+            await update.message.reply_text(
+                "⛔ <b>Blocked:</b> This file uses the main controller bot's token.\n"
+                "You cannot host @tdxhostingbot as a child bot.\n"
+                "Use a <b>different bot token</b> from @BotFather for your bot.",
+                parse_mode="HTML"
+            )
+            return
+
+        # 2. Reserve main bot username
+        if username == BOT_USERNAME:
+            temp_path.unlink(missing_ok=True)
+            await update.message.reply_text(
+                f"⛔ <b>Reserved:</b> Username <b>@{BOT_USERNAME}</b> is reserved for the main controller.\n"
+                "Please use a different username for your bot.",
+                parse_mode="HTML"
+            )
+            return
+
+        # 3. Prevent token collision with already hosted bots (different username but same token)
+        for existing_bot in self.registry.list_all():
+            if existing_bot.token == token and existing_bot.username != username:
+                temp_path.unlink(missing_ok=True)
+                await update.message.reply_text(
+                    f"⛔ <b>Token Conflict:</b> This token is already used by <b>@{existing_bot.username}</b>.\n"
+                    "Each bot must have a unique token from @BotFather.",
+                    parse_mode="HTML"
+                )
+                return
+
+        # Check if bot with this username already exists (update case)
         existing_bot = self.registry.get(username)
         is_update = existing_bot is not None
 
         if is_update:
+            # For updates, verify the token matches (prevent token hijacking)
+            if existing_bot.token != token:
+                temp_path.unlink(missing_ok=True)
+                await update.message.reply_text(
+                    f"⛔ <b>Token Mismatch:</b> Cannot update @{username} with a different token.\n"
+                    f"Current token: <code>{existing_bot.token[:10]}...{existing_bot.token[-5:]}</code>\n"
+                    f"New token: <code>{token[:10]}...{token[-5:]}</code>\n"
+                    "Delete the bot first if you want to change its token.",
+                    parse_mode="HTML"
+                )
+                return
+
             await update.message.reply_text(
                 f"🔄 Updating existing bot @{username}...\n"
                 f"Stopping old version and replacing with new file."
@@ -742,6 +798,24 @@ class HostBot:
 # ==================== ENTRY POINT ====================
 def main():
     host_bot = HostBot()
+    
+    # Startup cleanup: kill any orphaned child processes that might be the main bot
+    for bot_info in host_bot.registry.list_all():
+        if bot_info.username == BOT_USERNAME or bot_info.token == BOT_TOKEN:
+            if bot_info.pid and host_bot.process_manager.is_process_alive(bot_info.pid):
+                logger.warning(f"Startup cleanup: Killing orphaned main-bot process @{bot_info.username} (PID: {bot_info.pid})")
+                try:
+                    os.killpg(os.getpgid(bot_info.pid), signal.SIGKILL)
+                except Exception:
+                    pass
+            # Remove from registry as it shouldn't be there
+            host_bot.registry.remove(bot_info.username)
+            # Delete the bot file if it exists
+            try:
+                Path(bot_info.file_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+    
     try:
         host_bot.run()
     except KeyboardInterrupt:
